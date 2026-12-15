@@ -11,10 +11,12 @@ struct MeshPeekApp: App {
     }
 }
 
-// Regions must be in the coordinate space occupied by the web view. SwiftUI
-// already applies the asymmetric safe areas. Only the background is full-bleed.
+// The content surface spans the window. Keep system margins as metadata for
+// interactive controls, in the same physical coordinate system as the fold.
 private struct ViewerLayout: Equatable {
     let size: CGSize
+    var safe: UIEdgeInsets = .zero
+    var status: CGRect = .null
     let divisions: [CGRect]
     let occlusions: [CGRect]
     let regular: Bool
@@ -40,16 +42,44 @@ private struct ViewerLayout: Equatable {
         occlusions = []
     }
 
+    @MainActor
+    func measured(in view: WKWebView) -> ViewerLayout {
+        var result = self
+        guard let window = view.window else { return result }
+        // SwiftUI can zero a child view's own insets when the container
+        // ignores the safe area. Intersect the actual window safe frame
+        // with the view instead, including windows in Split View.
+        let frame = view.convert(window.bounds.inset(by: window.safeAreaInsets), from: window)
+        let bounds = view.bounds
+        let clipped = frame.intersection(bounds)
+        if !clipped.isEmpty {
+            result.safe = UIEdgeInsets(top: max(0, clipped.minY - bounds.minY),
+                left: max(0, clipped.minX - bounds.minX),
+                bottom: max(0, bounds.maxY - clipped.maxY),
+                right: max(0, bounds.maxX - clipped.maxX))
+        } else {
+            result.safe = view.safeAreaInsets
+        }
+        if let scene = window.windowScene, let manager = scene.statusBarManager,
+           !manager.isStatusBarHidden, !manager.statusBarFrame.isEmpty {
+            let rect = view.convert(manager.statusBarFrame, from: scene.screen.coordinateSpace)
+            result.status = rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+        }
+        return result
+    }
+
     var dictionary: [String: Any] {
         let bounds = CGRect(origin: .zero, size: size)
         func frames(_ regions: [CGRect]) -> [[CGFloat]] {
             regions.compactMap { rect in
                 let box = bounds.intersection(rect)
-                guard !box.isNull, box.width > 0 || box.height > 0 else { return nil }
-                return [box.minX, box.minY, max(1, box.width), max(1, box.height)]
+                guard !box.isEmpty else { return nil }
+                return [box.minX, box.minY, box.width, box.height]
             }
         }
         return ["width": size.width, "height": size.height,
+                "safe": [safe.top, safe.right, safe.bottom, safe.left],
+                "status": frames([status]), "edgeToEdge": true,
                 "divisions": frames(divisions), "occlusions": frames(occlusions),
                 "regular": regular, "reduceMotion": reduceMotion, "largeText": largeText,
                 "multipleWindows": multipleWindows, "active": active]
@@ -78,6 +108,7 @@ private struct ViewerScreen: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.scenePhase) private var phase
     @State private var failed = false
+    @State private var focused = false
     @State private var incoming: IncomingDocument?
     @State private var share: SharedImage?
     private let entry = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")
@@ -89,7 +120,8 @@ private struct ViewerScreen: View {
                     regular: horizontal == .regular && vertical == .regular,
                     reduceMotion: reduceMotion, largeText: textSize >= .xxLarge,
                     multipleWindows: multipleWindows, active: phase == .active),
-                    incoming: incoming, onFailure: { failed = true },
+                    incoming: incoming, onFailure: { focused = false; failed = true },
+                    onFocus: { focused = $0 },
                     onOpenWindow: { if multipleWindows { openWindow(id: "viewer") } },
                     onShare: { share = SharedImage(image: $0) },
                     onFinished: { if incoming?.id == $0 { incoming = nil } })
@@ -104,7 +136,10 @@ private struct ViewerScreen: View {
                 }
             }
         }
+        .ignoresSafeArea(.container, edges: failed ? [] : .all)
         .background(Color("Workbench").ignoresSafeArea())
+        .statusBarHidden(focused)
+        .persistentSystemOverlays(focused ? .hidden : .automatic)
         .sheet(item: $share) { ShareSheet(item: $0) }
         .onOpenURL { url in
             guard url.isFileURL else { return }
@@ -159,11 +194,26 @@ private final class IncomingDocument: Sendable {
     }
 }
 
+private final class EdgeWebView: WKWebView {
+    var geometryChanged: (() -> Void)?
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        geometryChanged?()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        geometryChanged?()
+    }
+}
+
 private struct OfflineViewer: UIViewRepresentable {
     let entry: URL
     let layout: ViewerLayout
     let incoming: IncomingDocument?
     let onFailure: () -> Void
+    let onFocus: (Bool) -> Void
     let onOpenWindow: () -> Void
     let onShare: (UIImage) -> Void
     let onFinished: (String) -> Void
@@ -175,7 +225,7 @@ private struct OfflineViewer: UIViewRepresentable {
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.userContentController.addScriptMessageHandler(context.coordinator,
             contentWorld: .page, name: "meshPeek")
-        let view = WKWebView(frame: .zero, configuration: config)
+        let view = EdgeWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.isOpaque = false
         view.backgroundColor = .clear
@@ -195,6 +245,7 @@ private struct OfflineViewer: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        (view as? EdgeWebView)?.geometryChanged = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "meshPeek", contentWorld: .page)
         view.navigationDelegate = nil
         view.stopLoading()
@@ -219,6 +270,7 @@ private struct OfflineViewer: UIViewRepresentable {
 
         func attach(_ view: WKWebView) {
             webView = view
+            (view as? EdgeWebView)?.geometryChanged = { [weak self] in self?.scheduleUpdate() }
             loaded = false
             sentLayout = nil
             sentFile = nil
@@ -238,8 +290,8 @@ private struct OfflineViewer: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.queued = false
-                guard self.loaded else { return }
-                let layout = self.host.layout
+                guard self.loaded, let view = self.webView else { return }
+                let layout = self.host.layout.measured(in: view)
                 if layout != self.sentLayout, layout.size.width > 0, layout.size.height > 0 {
                     self.sentLayout = layout
                     self.notify("layout", layout.dictionary)
@@ -272,6 +324,12 @@ private struct OfflineViewer: UIViewRepresentable {
                 return
             }
             switch action {
+            case "focus":
+                guard let enabled = command["enabled"] as? Bool else {
+                    replyHandler(nil, "无效的显示设置")
+                    return
+                }
+                host.onFocus(enabled)
             case "newWindow":
                 guard host.layout.multipleWindows else { replyHandler(nil, "当前无法打开新窗口"); return }
                 host.onOpenWindow()
@@ -330,6 +388,7 @@ private struct OfflineViewer: UIViewRepresentable {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            host.onFocus(false)
             if let lastRecovery, Date().timeIntervalSince(lastRecovery) < 15 {
                 host.onFailure()
                 return

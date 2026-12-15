@@ -3,25 +3,62 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:">
 <style>
-  body {background:#172432;color:white;font:17px system-ui;margin:20px}
-  pre {white-space:pre-wrap;font-size:15px}
-  output {color:#76ffc2}
+  *{box-sizing:border-box}
+  body{background:#1c3b50;color:white;font:14px system-ui;margin:0;overflow:hidden}
+  #surface{position:fixed;inset:0;background:linear-gradient(140deg,#15374a,#155477);border:4px solid #50e4bb}
+  #safe{position:fixed;border:1px dashed #ffb469;background:#14273a99;padding:14px 16px}
+  #css{position:absolute;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+  pre{white-space:pre-wrap;font-size:13px}
+  output{color:#76ffc2}
+  h2{margin:4px 0}
+  #edge{position:absolute;inset:auto 24px 8px;text-align:center;font-size:12px}
 </style>
-<h2>iPhone Duo • host test</h2>
-<pre id="geometry">Waiting for geometry</pre>
-<output id="result"></output>
+<div id="surface"></div><div id="css"></div>
+<section id="safe">
+  <h2>iPhone Duo • edge test</h2>
+  <pre id="geometry">Waiting for geometry</pre><output id="result"></output>
+</section>
+<div id="edge">WKWebView · bottom edge</div>
 <script>
-  const result = document.getElementById("result")
-  function report(message) { result.innerText += message + "\n" }
-  window.meshPeekHost = (event, state) => {
-    if (event !== "layout") return
-    document.getElementById("geometry").textContent = JSON.stringify(state, null, 2)
-    if (state.active) window.webkit.messageHandlers.meshPeek.postMessage({ action:"haptic" })
-      .then(() => report("Native reply OK"), err => report(String(err)))
+  const result=document.getElementById('result')
+  const report=message=>result.innerText+=message+'\n'
+  const send=(action,extra={})=>window.webkit.messageHandlers.meshPeek.postMessage({action,...extra})
+  let state, checked=false
+  function show(){
+    if(!state)return
+    const css=getComputedStyle(document.getElementById('css'))
+    const env=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k]))
+    const inset=state.safe.map((v,i)=>Math.max(v,env[i]))
+    document.getElementById('safe').style.inset=inset.map(x=>x+'px').join(' ')
+    const equal=Math.abs(state.width-innerWidth)<1&&Math.abs(state.height-innerHeight)<1
+    const fmt=boxes=>JSON.stringify(boxes,(k,v)=>typeof v==='number'?Math.round(v*10)/10:v)
+    document.getElementById('geometry').textContent=[
+      'SwiftUI   '+state.width+' x '+state.height,
+      'WebKit    '+innerWidth+' x '+innerHeight,
+      'Scale     '+devicePixelRatio,
+      'Window    '+fmt(state.safe),
+      'CSS       '+fmt(env),
+      'Status    '+fmt(state.status),
+      'Occlusion '+fmt(state.occlusions),
+      'Division  '+fmt(state.divisions),
+      'Match     '+equal,
+      'Active    '+state.active
+    ].join('\n')
   }
-  report(document.createElement("canvas").getContext("webgl2") ? "WebGL 2 OK" : "WebGL unavailable")
-  const source = new Blob(["postMessage('Worker OK')"],{type:"text/javascript"})
-  const worker = new Worker(URL.createObjectURL(source))
-  worker.onmessage = event => report(event.data)
-  worker.onerror = event => report(event.message)
+  window.meshPeekHost=(type,value)=>{
+    if(type!=='layout')return
+    state=value
+    show()
+    if(value.active&&!checked){
+      checked=true
+      send('haptic').then(()=>report('Native reply OK'),err=>report(String(err)))
+      setTimeout(()=>send('focus',{enabled:true}).then(()=>report('Focus reply OK'),err=>report(String(err))),65000)
+    }
+  }
+  addEventListener('resize',show)
+  report(document.createElement('canvas').getContext('webgl2')?'WebGL 2 OK':'WebGL unavailable')
+  const source=new Blob(["postMessage('Worker OK')"],{type:'text/javascript'})
+  const worker=new Worker(URL.createObjectURL(source))
+  worker.onmessage=event=>report(event.data)
+  worker.onerror=event=>report(event.message)
 </script>
