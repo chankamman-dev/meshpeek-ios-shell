@@ -8,7 +8,7 @@ permissions:
 jobs:
   build:
     runs-on: xcode-27
-    timeout-minutes: 24
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,8 +52,21 @@ jobs:
           xcodebuild -project MeshPeek.xcodeproj -scheme MeshPeek \
             -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/Duo" ARCHS=arm64 build
+      - name: Prepare optional simulator pose test
+        if: contains(github.event.head_commit.message, '[duo-poses]')
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Mustafa Dur's MIT-licensed test driver runs on the Mac only.
+          # Never link simulator controls into either application target.
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 40 --retry 2 -o duo-hinge.m \
+            "https://raw.githubusercontent.com/tosbaha/duo-fold-control/6207cc897648959c3c2213ac3a2dcf38f6f9eb41/tools/duo-hinge.m"
+          echo '771a6ef85afaa95ed2868b35c2966872e958e2675042edf940e396a411ffdb0c  duo-hinge.m' | shasum -a 256 -c -
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -o duo-hinge duo-hinge.m
       - name: Smoke test on iPhone Duo
-        timeout-minutes: 14
+        timeout-minutes: 22
         shell: bash
         run: |
           set -euo pipefail
@@ -66,20 +79,28 @@ jobs:
           echo "Installing simulator test"
           xcrun simctl install "$udid" "$RUNNER_TEMP/Duo/Build/Products/Release-iphonesimulator/MeshPeek.app"
           xcrun simctl launch "$udid" dev.chankamman.MeshPeek
-          xcrun simctl help | grep -iE 'fold|posture|orient|display' || true
-          xcrun simctl help io | head -80 || true
-          xcrun simctl help ui || true
-          sleep 55
-          for display in 1 3; do
-            xcrun simctl io "$udid" screenshot --display="$display" "duo-$display.png" || true
-          done
           sleep 50
-          for display in 1 3; do
-            xcrun simctl io "$udid" screenshot --display="$display" "duo-$display-late.png" || true
-          done
-          test -s duo-1-late.png || test -s duo-3-late.png
+          capture() {
+            xcrun simctl io "$udid" screenshot --display="$1" "duo-$2.png"
+          }
+          capture 1 closed
+          if [[ -x "$RUNNER_TEMP/duo-hinge" ]]; then
+            export DEVELOPER_DIR="$(xcode-select -p)"
+            for pose in flat half closed; do
+              "$RUNNER_TEMP/duo-hinge" -d "$udid" "$pose"
+              sleep 25
+              if [[ "$pose" == closed ]]; then
+                capture 1 reclosed
+              else
+                capture 3 "$pose"
+              fi
+            done
+          else
+            capture 3 inner
+          fi
           sips -g pixelWidth -g pixelHeight duo*.png
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: duo-smoke
           path: duo*.png
