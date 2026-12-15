@@ -45,8 +45,8 @@ private struct ViewerLayout: Equatable {
         func frames(_ regions: [CGRect]) -> [[CGFloat]] {
             regions.compactMap { rect in
                 let box = bounds.intersection(rect)
-                guard !box.isEmpty else { return nil }
-                return [box.minX, box.minY, box.width, box.height]
+                guard !box.isNull, box.width > 0 || box.height > 0 else { return nil }
+                return [box.minX, box.minY, max(1, box.width), max(1, box.height)]
             }
         }
         return ["width": size.width, "height": size.height,

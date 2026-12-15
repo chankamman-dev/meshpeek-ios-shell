@@ -8,7 +8,7 @@ permissions:
 jobs:
   build:
     runs-on: xcode-27
-    timeout-minutes: 12
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,8 +43,17 @@ jobs:
           path: MeshPeek-host.zip
           retention-days: 1
           if-no-files-found: error
-      - name: Smoke test on iPhone Duo
+      - name: Compile simulator test before boot
         timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp .github/duo-smoke.html Web/index.html
+          xcodebuild -project MeshPeek.xcodeproj -scheme MeshPeek \
+            -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/Duo" ARCHS=arm64 build
+      - name: Smoke test on iPhone Duo
+        timeout-minutes: 14
         shell: bash
         run: |
           set -euo pipefail
@@ -52,19 +61,21 @@ jobs:
           import json, sys
           devices = json.load(sys.stdin)["devices"]
           print(next(d["udid"] for runtime in sorted(devices, reverse=True) for d in devices[runtime] if d["name"] == "iPhone Duo" and d["isAvailable"]))')
-          xcrun simctl boot "$udid"
-          cp .github/duo-smoke.html Web/index.html
-          xcodebuild -quiet -project MeshPeek.xcodeproj -scheme MeshPeek \
-            -configuration Debug -sdk iphonesimulator -destination "id=$udid" \
-            -derivedDataPath "$RUNNER_TEMP/Duo" build
+          echo "Booting iPhone Duo"
           xcrun simctl bootstatus "$udid" -b
-          xcrun simctl install "$udid" "$RUNNER_TEMP/Duo/Build/Products/Debug-iphonesimulator/MeshPeek.app"
+          echo "Installing simulator test"
+          xcrun simctl install "$udid" "$RUNNER_TEMP/Duo/Build/Products/Release-iphonesimulator/MeshPeek.app"
           xcrun simctl launch "$udid" dev.chankamman.MeshPeek
-          sleep 14
-          xcrun simctl io "$udid" screenshot --display=1 duo.png || xcrun simctl io "$udid" screenshot duo.png
+          sleep 35
+          xcrun simctl io "$udid" screenshot duo.png
+          sips -g pixelWidth -g pixelHeight duo.png
+          xcrun simctl help | grep -iE 'fold|posture|orient|display' || true
+          xcrun simctl help io | head -80 || true
+          sleep 15
+          xcrun simctl io "$udid" screenshot duo-late.png
       - uses: actions/upload-artifact@v4
         with:
           name: duo-smoke
-          path: duo.png
+          path: duo*.png
           retention-days: 1
           if-no-files-found: error
