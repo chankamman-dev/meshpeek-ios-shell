@@ -66,13 +66,19 @@ jobs:
           echo "Installing simulator test"
           xcrun simctl install "$udid" "$RUNNER_TEMP/Duo/Build/Products/Release-iphonesimulator/MeshPeek.app"
           xcrun simctl launch "$udid" dev.chankamman.MeshPeek
-          sleep 35
-          xcrun simctl io "$udid" screenshot duo.png
-          sips -g pixelWidth -g pixelHeight duo.png
           xcrun simctl help | grep -iE 'fold|posture|orient|display' || true
           xcrun simctl help io | head -80 || true
-          sleep 15
-          xcrun simctl io "$udid" screenshot duo-late.png
+          xcrun simctl help ui || true
+          sleep 55
+          for display in 1 3; do
+            xcrun simctl io "$udid" screenshot --display="$display" "duo-$display.png" || true
+          done
+          sleep 50
+          for display in 1 3; do
+            xcrun simctl io "$udid" screenshot --display="$display" "duo-$display-late.png" || true
+          done
+          test -s duo-1-late.png || test -s duo-3-late.png
+          sips -g pixelWidth -g pixelHeight duo*.png
       - uses: actions/upload-artifact@v4
         with:
           name: duo-smoke
