@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:">
+<style>
+  body {background:#172432;color:white;font:17px system-ui;margin:20px}
+  pre {white-space:pre-wrap;font-size:15px}
+  output {color:#76ffc2}
+</style>
+<h2>iPhone Duo • host test</h2>
+<pre id="geometry">Waiting for geometry</pre>
+<output id="result"></output>
+<script>
+  const result = document.getElementById("result")
+  function report(message) { result.innerText += message + "\n" }
+  window.meshPeekHost = (event, state) => {
+    if (event !== "layout") return
+    document.getElementById("geometry").textContent = JSON.stringify(state, null, 2)
+    if (state.active) window.webkit.messageHandlers.meshPeek.postMessage({ action:"haptic" })
+      .then(() => report("Native reply OK"), err => report(String(err)))
+  }
+  report(document.createElement("canvas").getContext("webgl2") ? "WebGL 2 OK" : "WebGL unavailable")
+  const source = new Blob(["postMessage('Worker OK')"],{type:"text/javascript"})
+  const worker = new Worker(URL.createObjectURL(source))
+  worker.onmessage = event => report(event.data)
+  worker.onerror = event => report(event.message)
+</script>
