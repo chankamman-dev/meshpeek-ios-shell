@@ -253,7 +253,7 @@ private struct OfflineViewer: UIViewRepresentable {
 
         private func notify(_ type: String, _ value: [String: Any]) {
             webView?.callAsyncJavaScript("window.meshPeekHost?.(type, value)",
-                arguments: ["type": type, "value": value], in: nil, contentWorld: .page,
+                arguments: ["type": type, "value": value], in: nil, in: .page,
                 completionHandler: nil)
         }
 
