@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 @main
@@ -79,7 +80,7 @@ private struct ViewerLayout: Equatable {
         }
         return ["width": size.width, "height": size.height,
                 "safe": [safe.top, safe.right, safe.bottom, safe.left],
-                "status": frames([status]), "edgeToEdge": true,
+                "status": frames([status]), "edgeToEdge": true, "batchPicker": true,
                 "divisions": frames(divisions), "occlusions": frames(occlusions),
                 "regular": regular, "reduceMotion": reduceMotion, "largeText": largeText,
                 "multipleWindows": multipleWindows, "active": active]
@@ -109,7 +110,9 @@ private struct ViewerScreen: View {
     @Environment(\.scenePhase) private var phase
     @State private var failed = false
     @State private var focused = false
-    @State private var incoming: IncomingDocument?
+    @State private var incoming: [IncomingDocument] = []
+    @State private var picking = false
+    @State private var pickerFailed = false
     @State private var share: SharedImage?
     private let entry = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")
 
@@ -122,9 +125,10 @@ private struct ViewerScreen: View {
                     multipleWindows: multipleWindows, active: phase == .active),
                     incoming: incoming, onFailure: { focused = false; failed = true },
                     onFocus: { focused = $0 },
+                    onChooseFiles: { picking = true },
                     onOpenWindow: { if multipleWindows { openWindow(id: "viewer") } },
                     onShare: { share = SharedImage(image: $0) },
-                    onFinished: { if incoming?.id == $0 { incoming = nil } })
+                    onFinished: { id in incoming.removeAll { $0.id == id } })
                     .frame(width: proxy.size.width, height: proxy.size.height)
             } else {
                 ContentUnavailableView {
@@ -141,9 +145,21 @@ private struct ViewerScreen: View {
         .statusBarHidden(focused)
         .persistentSystemOverlays(focused ? .hidden : .automatic)
         .sheet(item: $share) { ShareSheet(item: $0) }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.data],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                incoming.append(contentsOf: urls.filter(\.isFileURL).map(IncomingDocument.init))
+            case .failure:
+                pickerFailed = true
+            }
+        }
+        .alert("无法打开文件选择器", isPresented: $pickerFailed) {
+            Button("好", role: .cancel) {}
+        }
         .onOpenURL { url in
             guard url.isFileURL else { return }
-            incoming = IncomingDocument(url)
+            incoming.append(IncomingDocument(url))
             failed = false
         }
     }
@@ -154,22 +170,25 @@ private struct ViewerScreen: View {
 private final class IncomingDocument: Sendable {
     let id = UUID().uuidString
     let url: URL
-    private let scoped: Bool
     private let reader = Reader()
 
-    init(_ url: URL) {
-        self.url = url
-        scoped = url.startAccessingSecurityScopedResource()
-    }
-    deinit {
-        if scoped { url.stopAccessingSecurityScopedResource() }
-    }
+    init(_ url: URL) { self.url = url }
 
+    // Only the item currently being read needs a security scope and handle.
+    // A cancelled pending item never opens its file.
     private actor Reader {
         var handle: FileHandle?
+        var scopedURL: URL?
         var length: Int = 0
 
+        deinit {
+            try? handle?.close()
+            scopedURL?.stopAccessingSecurityScopedResource()
+        }
+
         func open(_ url: URL) throws -> Int {
+            if handle != nil { return length }
+            if scopedURL == nil, url.startAccessingSecurityScopedResource() { scopedURL = url }
             let properties = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard properties.isRegularFile == true, let size = properties.fileSize,
                   size > 0 && size <= 220 * 1_048_576 else { throw CocoaError(.fileReadTooLarge) }
@@ -211,9 +230,10 @@ private final class EdgeWebView: WKWebView {
 private struct OfflineViewer: UIViewRepresentable {
     let entry: URL
     let layout: ViewerLayout
-    let incoming: IncomingDocument?
+    let incoming: [IncomingDocument]
     let onFailure: () -> Void
     let onFocus: (Bool) -> Void
+    let onChooseFiles: () -> Void
     let onOpenWindow: () -> Void
     let onShare: (UIImage) -> Void
     let onFinished: (String) -> Void
@@ -258,7 +278,7 @@ private struct OfflineViewer: UIViewRepresentable {
         private var loaded = false
         private var queued = false
         private var sentLayout: ViewerLayout?
-        private var sentFile: String?
+        private var sentFiles = Set<String>()
         private var lastRecovery: Date?
 
         init(_ host: OfflineViewer) {
@@ -273,7 +293,7 @@ private struct OfflineViewer: UIViewRepresentable {
             (view as? EdgeWebView)?.geometryChanged = { [weak self] in self?.scheduleUpdate() }
             loaded = false
             sentLayout = nil
-            sentFile = nil
+            sentFiles.removeAll()
             view.loadFileURL(host.entry, allowingReadAccessTo: host.entry.deletingLastPathComponent())
         }
 
@@ -296,9 +316,13 @@ private struct OfflineViewer: UIViewRepresentable {
                     self.sentLayout = layout
                     self.notify("layout", layout.dictionary)
                 }
-                if let file = self.host.incoming, self.sentFile != file.id {
-                    self.sentFile = file.id
-                    self.notify("document", ["id": file.id, "name": file.url.lastPathComponent])
+                let pending = self.host.incoming
+                self.sentFiles.formIntersection(pending.map(\.id))
+                let added = pending.filter { !self.sentFiles.contains($0.id) }
+                if !added.isEmpty {
+                    self.sentFiles.formUnion(added.map(\.id))
+                    let files = added.map { ["id": $0.id, "name": $0.url.lastPathComponent] }
+                    self.notify("documents", ["files": files])
                 }
             }
         }
@@ -330,6 +354,8 @@ private struct OfflineViewer: UIViewRepresentable {
                     return
                 }
                 host.onFocus(enabled)
+            case "chooseFiles":
+                host.onChooseFiles()
             case "newWindow":
                 guard host.layout.multipleWindows else { replyHandler(nil, "当前无法打开新窗口"); return }
                 host.onOpenWindow()
@@ -343,7 +369,8 @@ private struct OfflineViewer: UIViewRepresentable {
                 }
                 host.onShare(image)
             case "size", "read", "finish":
-                guard let file = host.incoming, command["id"] as? String == file.id else {
+                guard let id = command["id"] as? String,
+                      let file = host.incoming.first(where: { $0.id == id }) else {
                     replyHandler(nil, "文件已切换")
                     return
                 }
