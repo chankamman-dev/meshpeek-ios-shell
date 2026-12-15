@@ -1,0 +1,45 @@
+name: Build iOS shell
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile for iPhone and iPad
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodebuild -project MeshPeek.xcodeproj -scheme MeshPeek \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/Derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 build
+      - name: Verify and archive the unsigned host
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/Derived/Build/Products/Release-iphoneos/MeshPeek.app"
+          test -s "$app/Assets.car"
+          test -s "$app/Web/index.html"
+          plutil -lint "$app/Info.plist"
+          xcrun lipo -verify_arch arm64 "$app/MeshPeek"
+          xcrun vtool -show-build "$app/MeshPeek"
+          mkdir Payload
+          ditto "$app" Payload/MeshPeek.app
+          /usr/bin/zip -qry MeshPeek-host.zip Payload
+          shasum -a 256 MeshPeek-host.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meshpeek-ios-host
+          path: MeshPeek-host.zip
+          retention-days: 1
+          if-no-files-found: error
